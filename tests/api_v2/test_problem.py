@@ -2,15 +2,27 @@
 
 import json
 import re
+from collections.abc import Iterator, Sequence
 from typing import Annotated, Literal
 
 import pytest
 from aiohttp import web
-from pydantic import AfterValidator, BaseModel, Field, ValidationError
+from aiohttp.test_utils import TestClient
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+)
 
+from ledfx.api.v2.core.app import BOUND_ROUTES_KEY
+from ledfx.api.v2.core.live import LIVE_KEY
 from ledfx.api.v2.core.message import MessageKey
 from ledfx.api.v2.core.partial import PatchValidationError
 from ledfx.api.v2.core.problem import (
+    LOC_WITHOUT_MODEL,
     MAX_PROBLEM_ERRORS,
     PROBLEM_PREFIX,
     InUseBy,
@@ -211,6 +223,110 @@ def test_a_validators_reason_stands_alone_and_calls_a_virtual_a_light() -> None:
     # v1's text
     first = refused.value.errors()[0]["msg"]
     assert first == "Value error, No virtual has the id 'ghost'"
+
+
+class _Solid(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["solid"]
+    solid: list[int] = []
+    color: Annotated[str, AfterValidator(_not_a_color)] = "red"
+    way: Literal["up", "down"] = "up"
+    speed: Annotated[int, AfterValidator(_refuse)] = 1
+
+
+class _Dots(BaseModel):
+    type: Literal["dots"]
+    count: int
+
+
+class _Drawing(BaseModel):
+    nodes: list[
+        Annotated[_Solid | _Dots, Field(discriminator="type"), LOC_WITHOUT_MODEL]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("node", "loc", "type_", "params"),
+    [
+        ({"type": "dots", "count": "many"}, ["count"], "int_type", {}),
+        ({"type": "dots"}, ["count"], "missing", {}),
+        ({"type": "lines"}, [], "union_tag_invalid", None),
+        ({}, [], "union_tag_not_found", None),
+        (None, [], "dict_type", {}),
+        ({"type": "solid", "solid": 1}, ["solid"], "list_type", {}),
+        ({"type": "solid", "solid": [1, "x"]}, ["solid", 1], "int_type", {}),
+        ({"type": "solid", "dots": 1}, ["dots"], "extra_forbidden", {}),
+        (
+            {"type": "solid", "way": "left"},
+            ["way"],
+            "literal_error",
+            {"expected": "'up' or 'down'"},
+        ),
+        ({"type": "solid", "color": "x"}, ["color"], "color_not_valid", {"value": "x"}),
+        ({"type": "solid", "speed": 1}, ["speed"], "value_error", {}),
+    ],
+)
+def test_the_model_of_a_union_is_not_in_a_loc(
+    node: dict[str, object] | None,
+    loc: list[str | int],
+    type_: str,
+    params: dict[str, object] | None,
+) -> None:
+    """A loc is a place in what was sent. The rest of the error stays as it is."""
+    sent = {"nodes": [{"type": "dots", "count": 1}, node]}
+    for refuse in (
+        lambda: _Drawing.model_validate(sent, strict=True),
+        lambda: _Drawing.model_validate_json(json.dumps(sent), strict=True),
+    ):
+        with pytest.raises(ValidationError) as info:
+            refuse()
+        [error] = validation_errors(info.value, ("body",))
+        assert (error.loc, error.type) == (["body", "nodes", 1, *loc], type_)
+        if params is not None:
+            assert error.params == params
+
+
+def _unions_with_the_model_in_loc(
+    schema: object, *, without: bool = False
+) -> Iterator[object]:
+    """Of a schema of pydantic's core, those with a discriminator."""
+    if isinstance(schema, dict):
+        discriminator = schema.get("discriminator")
+        # A function chooses the type of a JsonValue, which refuses nothing.
+        is_one = schema.get("type") == "tagged-union" and isinstance(discriminator, str)
+        if is_one and not without:
+            yield discriminator
+        function = schema.get("function")
+        without = (
+            isinstance(function, dict)
+            and function.get("function") is LOC_WITHOUT_MODEL.func
+        )
+        for part in schema.values():
+            yield from _unions_with_the_model_in_loc(part, without=without)
+    elif isinstance(schema, Sequence) and not isinstance(schema, str):
+        for part in schema:
+            yield from _unions_with_the_model_in_loc(part)
+
+
+async def test_no_union_of_a_request_puts_its_model_in_a_loc(
+    v2_client: TestClient[web.Request, web.Application],
+) -> None:
+    bodies: dict[str, object] = {}
+    for route in v2_client.app[BOUND_ROUTES_KEY]:
+        if route.patch_model is not None:
+            bodies[route.operation_id] = TypeAdapter(route.patch_model).core_schema
+        elif route.body_adapter is not None:
+            bodies[route.operation_id] = route.body_adapter.core_schema
+    for handler in v2_client.app[LIVE_KEY].handlers:
+        bodies[handler.message_type] = TypeAdapter(handler.model).core_schema
+    assert {"create_scene", "update_config", "send_client_message"} <= set(bodies)
+    found = {
+        name: unions
+        for name, schema in bodies.items()
+        if (unions := list(_unions_with_the_model_in_loc(schema)))
+    }
+    assert found == {}
 
 
 def test_validation_errors_prefixes_locs() -> None:

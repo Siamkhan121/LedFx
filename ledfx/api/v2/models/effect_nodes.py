@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, create_model
 from pydantic.config import JsonDict
 from pydantic.fields import FieldInfo
 
+from ledfx.api.v2.core.problem import LOC_WITHOUT_MODEL
 from ledfx.api.v2.models.plugins import literal_of
 from ledfx.configuration.jsonshape import as_dict
 from ledfx.effect_builder.description import MAX_DIALS, MAX_NODES, VERSION
@@ -147,6 +148,7 @@ else:
     EffectNode = Annotated[
         Union[tuple(_node_model(*item) for item in NODE_TYPES.items())],  # noqa: UP007
         Field(discriminator="type"),
+        LOC_WITHOUT_MODEL,
     ]
 
 

@@ -4,10 +4,25 @@ import logging
 import secrets
 from collections.abc import Mapping
 from http import HTTPStatus
+from typing import LiteralString, cast, get_args
 
 from aiohttp import web
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from pydantic_core import ErrorDetails, from_json
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    ValidatorFunctionWrapHandler,
+    WrapValidator,
+)
+from pydantic_core import (
+    ErrorDetails,
+    InitErrorDetails,
+    PydanticCustomError,
+    PydanticKnownError,
+    from_json,
+)
+from pydantic_core.core_schema import ErrorType
 
 from ledfx.api.v2.core.encode import as_json
 from ledfx.api.v2.core.message import MessageKey, as_params, message_key
@@ -122,6 +137,42 @@ class ProblemError(Exception):
 def new_instance() -> str:
     """A request id for Problem.instance and the log line: req- + 8 hex."""
     return f"req-{secrets.token_hex(4)}"
+
+
+_OF_PYDANTIC: tuple[str, ...] = get_args(ErrorType)
+
+
+def _without_model_in_loc(
+    value: object, one_of: ValidatorFunctionWrapHandler
+) -> object:
+    """pydantic's loc begins with the model of the union, such as "trigger" for
+    {"type": "trigger"}. That is no place in what the client sent."""
+    if not isinstance(value, dict):
+        raise PydanticKnownError("dict_type")
+    try:
+        return one_of(value)
+    except ValidationError as err:
+        errors: list[InitErrorDetails] = [
+            {
+                "type": error["type"]
+                if error["type"] in _OF_PYDANTIC
+                else PydanticCustomError(
+                    cast("LiteralString", error["type"]),
+                    cast("LiteralString", error["msg"]),
+                    error.get("ctx"),
+                ),
+                "loc": error["loc"][1:],
+                "input": error["input"],
+                "ctx": error.get("ctx", {}),
+            }
+            for error in err.errors(include_url=False)
+        ]
+        raise ValidationError.from_exception_data(err.title, errors) from None
+
+
+# Of a request's union with a discriminator: put it behind that. The models then get
+# Python objects, so strict refuses a list for a tuple or a set, and a text for a date.
+LOC_WITHOUT_MODEL = WrapValidator(_without_model_in_loc)
 
 
 def validation_errors(
